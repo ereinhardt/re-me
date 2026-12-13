@@ -55,19 +55,20 @@ async function processQueue(gateway) {
         continue;
       }
 
-      // Log all 3 options
-      for (let i = 0; i < 3; i++) {
-        const opt = suggestions[i];
+      // Log all options
+      suggestions.forEach((opt, i) => {
         console.log(
           `  Option ${i + 1}: ${opt[`message-content-${i + 1}`]},${opt[`timestamp-${i + 1}`]},${opt[`message-id-${i + 1}`]}`,
         );
-      }
+      });
 
-      // Random pick among the options without a blacklisted word; if all 3
-      // contain one, nothing is sent.
-      const allowed = [0, 1, 2].filter(
-        (i) => !isBlacklisted(suggestions[i][`message-content-${i + 1}`]),
-      );
+      // Random pick among the options without a blacklisted word; if all of
+      // them contain one, nothing is sent.
+      const allowed = suggestions
+        .map((_, i) => i)
+        .filter(
+          (i) => !isBlacklisted(suggestions[i][`message-content-${i + 1}`]),
+        );
       if (allowed.length === 0) {
         console.log(`All options blacklisted, no reply sent to ${sender}`);
         continue;

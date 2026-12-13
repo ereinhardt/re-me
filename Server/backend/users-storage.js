@@ -64,6 +64,8 @@ function normalizeMessage(message) {
 }
 
 function saveContact(phone, data) {
+  // The folder may have been deleted while the server is running.
+  fs.mkdirSync(USERS_DIR, { recursive: true });
   const file = getContactFile(phone);
   fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }

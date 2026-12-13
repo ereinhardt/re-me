@@ -2,22 +2,33 @@ const p = require("path");
 const { readFileSync, existsSync, statSync } = require("fs");
 const ort = require("onnxruntime-node");
 const { SentencePieceProcessor } = require("@sctg/sentencepiece-js");
+const { loadContact } = require("./users-storage");
 
-// Retrieval configuration: Universal Sentence Encoder multilingual QA
-// dual-encoder (ONNX, int8) + int8-quantized in-memory vector index.
-// Incoming messages are embedded with the question encoder, the CSV messages
-// (candidate replies) with the response encoder.
+// Incoming messages are embedded with the question encoder, the replies in
+// the CSV with the response encoder.
 const MODEL_DIR = p.join(
   __dirname,
   "../models/universal-sentence-encoder-multilingual-dialogue",
 );
 const MODEL_VARIANT = "int8";
-// The encoders output 512 dimensions; only the first 256 are kept (benchmark:
-// half the storage for ~3 % lower MRR).
+// Only the first 256 of 512 dimensions are used (half the memory, ~3 % worse).
 const EMBEDDING_DIM = 256;
 const RETRIEVAL_TOP_K = 3;
 
-// SentencePiece special ids (see tokenizer.json: add_bos + add_eos).
+// Context: the last messages of the conversation are searched together with
+// the current one. The current message counts MSG_WEIGHT times as much.
+// The last replies sent are not suggested again.
+const CONTEXT_MSGS = 5;
+const MSG_WEIGHT = 2.0;
+// Older messages belong to an earlier conversation and are not used as context.
+const CONTEXT_MAX_AGE_SECONDS = 3 * 60 * 60;
+// Messages from the server itself, not part of the conversation.
+const SYSTEM_TEXTS = new Set([
+  "Bad Server-Response!",
+  "Users message limit reached. Try again tomorrow.",
+]);
+
+// Start and end token ids.
 const BOS_ID = 1;
 const EOS_ID = 2;
 
@@ -26,16 +37,15 @@ const MESSAGE_INDEX_PATH = p.join(
   "../message-data/message_index.csv",
 );
 
-// Singletons, initialised once via initMatching().
+// Set once by initMatching().
 let tokenizer = null;
 let questionEncoder = null;
 let responseEncoder = null;
-// messageIndex = [{ content, timestamp, id, q:Int8Array, norm }]
+// [{ content, timestamp, id, q: Int8Array, norm }]
 let messageIndex = null;
 
-// CSV helpers (RFC 4180): fields may be quoted ("...") and then contain
-// commas and line breaks; a quote inside a quoted field is written as "".
-// The header row is skipped.
+// Reads the CSV (quoted fields may contain commas, line breaks and "").
+// Skips the header row.
 function parseCsv(csvText) {
   const text = csvText.replace(/\r\n?/g, "\n");
   const records = [];
@@ -79,7 +89,7 @@ function parseCsv(csvText) {
   return rows;
 }
 
-// Embedding (the encoders take one unpadded text per call)
+// Embedding (one text per call)
 function tokenize(text) {
   return Int32Array.from([BOS_ID, ...tokenizer.encodeIds(text), EOS_ID]);
 }
@@ -95,7 +105,7 @@ async function embedQuestion(text) {
 }
 
 async function embedResponse(text) {
-  // No conversation context available: context_ids = input_ids.
+  // The CSV has no context per message, so the text itself is used.
   const ids = tokenize(text);
   const { outputs } = await responseEncoder.run({
     input_ids: idsTensor(ids),
@@ -106,8 +116,7 @@ async function embedResponse(text) {
 
 // MARK: - int8 quantization
 
-// Symmetric per-vector int8 quantization (scale = maxAbs / 127). Cosine
-// similarity is scale-invariant, so only the int8 values are kept.
+// Scales a vector to whole numbers from -127 to 127 (a quarter of the memory).
 function quantizeVector(vec) {
   let maxAbs = 0;
   for (let i = 0; i < vec.length; i++) {
@@ -125,17 +134,14 @@ function quantizeVector(vec) {
   return q;
 }
 
-// L2 norm of an int8 vector (precomputed once so search stays cheap).
+// Length of a vector, computed once per message.
 function int8Norm(q) {
   let s = 0;
   for (let i = 0; i < q.length; i++) s += q[i] * q[i];
   return Math.sqrt(s);
 }
 
-// Brute-force cosine top-K (no vector DB needed for this dataset size). The
-// query stays in full precision; documents are int8. Cosine is scale-invariant,
-// so comparing the float query against the raw int8 values (divided by the
-// precomputed int8 norm) yields the same ranking as full-precision vectors.
+// Cosine similarity between the query and a message (1 = same direction).
 function cosineSimilarity(query, queryNorm, row) {
   const q = row.q;
   let dot = 0;
@@ -144,6 +150,23 @@ function cosineSimilarity(query, queryNorm, row) {
   return denom === 0 ? 0 : dot / denom;
 }
 
+function normalize(vec) {
+  let s = 0;
+  for (let i = 0; i < vec.length; i++) s += vec[i] * vec[i];
+  const n = Math.sqrt(s) || 1;
+  return vec.map((x) => x / n);
+}
+
+// Search vector: current message mixed with the history (one message per
+// line). The first message of a conversation is used alone.
+async function embedQuery(message, history) {
+  const qMsg = normalize(await embedQuestion(message));
+  if (history.length <= 1) return qMsg;
+  const qCtx = normalize(await embedQuestion(history.join("\n")));
+  return normalize(qMsg.map((x, i) => MSG_WEIGHT * x + qCtx[i]));
+}
+
+// The k most similar messages, compares against all of them.
 function topK(rows, queryVector, k) {
   let s = 0;
   for (let i = 0; i < EMBEDDING_DIM; i++) s += queryVector[i] * queryVector[i];
@@ -154,8 +177,7 @@ function topK(rows, queryVector, k) {
     .slice(0, k);
 }
 
-// Initialise the matching: load the ONNX encoders and (re)build the vector
-// index from the CSV. Called once on start.
+// Loads the model and embeds all messages from the CSV. Called once on start.
 async function initMatching() {
   console.log(`Loading embedding model: ${MODEL_DIR} (${MODEL_VARIANT})`);
   tokenizer = new SentencePieceProcessor();
@@ -167,7 +189,6 @@ async function initMatching() {
     p.join(MODEL_DIR, `response_encoder_${MODEL_VARIANT}.onnx`),
   );
 
-  // (Re)build the index from the CSV.
   const csvText = readFileSync(MESSAGE_INDEX_PATH, { encoding: "utf8" });
   const rows = parseCsv(csvText);
   const total = rows.length;
@@ -189,8 +210,7 @@ async function initMatching() {
   console.log("Matching initialisation complete.");
 }
 
-// Retrieval: the 3 replies whose response embedding best matches the message,
-// as suggestion objects (best match first).
+// The RETRIEVAL_TOP_K best replies to the message, best first.
 async function getMessageSuggestions(initial_message, sender) {
   if (!messageIndex) {
     throw new Error(
@@ -200,8 +220,28 @@ async function getMessageSuggestions(initial_message, sender) {
 
   console.log(`Match request for ${sender}: ${initial_message}`);
 
-  const queryEmbedding = await embedQuestion(initial_message);
-  const candidates = topK(messageIndex, queryEmbedding, RETRIEVAL_TOP_K);
+  // The history already ends with the current message. Failed messages and
+  // server messages are left out.
+  const messages = loadContact(sender).messages.filter(
+    (m) => !m.failed && !SYSTEM_TEXTS.has(m.text),
+  );
+  const history = messages
+    .slice(-CONTEXT_MSGS)
+    .filter((m) => Date.now() / 1000 - Number(m.timestamp) <= CONTEXT_MAX_AGE_SECONDS)
+    .map((m) => m.text);
+  const used = new Set(
+    messages
+      .filter((m) => m.type === "outgoing")
+      .slice(-CONTEXT_MSGS)
+      .map((m) => m.text),
+  );
+
+  const queryEmbedding = await embedQuery(initial_message, history);
+  const candidates = topK(
+    messageIndex.filter((row) => !used.has(row.content)),
+    queryEmbedding,
+    RETRIEVAL_TOP_K,
+  );
   if (candidates.length < RETRIEVAL_TOP_K) {
     throw new Error("Not enough candidate messages retrieved from vector index");
   }
@@ -212,8 +252,8 @@ async function getMessageSuggestions(initial_message, sender) {
   }));
 }
 
-// Number of messages in message_index.csv, re-read only when the file changes
-// (shown in the settings interface).
+// Number of messages in the CSV (for the settings page), re-read only when
+// the file changes.
 let messageCount = { mtimeMs: null, count: 0 };
 function countMessages() {
   if (!existsSync(MESSAGE_INDEX_PATH)) return 0;

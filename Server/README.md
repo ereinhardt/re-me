@@ -1,4 +1,4 @@
-# re-me – Server-Version (v.3.1-11-2026)
+# re-me – Server-Version (v.3.2-12-2026)
 
 "re: me – Server" automatically responds to incoming SMS with a matching message from its dataset.
 
