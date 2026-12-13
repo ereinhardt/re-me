@@ -10,7 +10,9 @@ const MODEL_DIR = p.join(
   __dirname,
   "../models/universal-sentence-encoder-multilingual-dialogue",
 );
-const MODEL_VARIANT = "int8";
+// Full-precision model ("int8" starts twice as fast, but its best reply
+// differs in ~9 % of cases).
+const MODEL_VARIANT = "none";
 // Only the first 256 of 512 dimensions are used (half the memory, ~3 % worse).
 const EMBEDDING_DIM = 256;
 const RETRIEVAL_TOP_K = 3;
