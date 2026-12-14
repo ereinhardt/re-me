@@ -13,16 +13,14 @@ const MODEL_DIR = p.join(
 // Full-precision model ("int8" starts twice as fast, but its best reply
 // differs in ~9 % of cases).
 const MODEL_VARIANT = "none";
-// Only the first 256 of 512 dimensions are used (half the memory, ~3 % worse).
-const EMBEDDING_DIM = 256;
+const EMBEDDING_DIM = 512;
 const RETRIEVAL_TOP_K = 3;
 
 // Context: the last messages of the conversation are searched together with
 // the current one. The current message counts MSG_WEIGHT times as much.
 // The last replies sent are not suggested again.
-const CONTEXT_MSGS = 5;
-const MSG_WEIGHT = 2.0;
-// Older messages belong to an earlier conversation and are not used as context.
+const CONTEXT_MSGS = 3;
+const MSG_WEIGHT = 1.5;
 const CONTEXT_MAX_AGE_SECONDS = 3 * 60 * 60;
 // Messages from the server itself, not part of the conversation.
 const SYSTEM_TEXTS = new Set([
@@ -247,10 +245,11 @@ async function getMessageSuggestions(initial_message, sender) {
   if (candidates.length < RETRIEVAL_TOP_K) {
     throw new Error("Not enough candidate messages retrieved from vector index");
   }
-  return candidates.map(({ row }, i) => ({
+  return candidates.map(({ row, score }, i) => ({
     [`message-content-${i + 1}`]: row.content,
     [`timestamp-${i + 1}`]: row.timestamp,
     [`message-id-${i + 1}`]: row.id,
+    [`score-${i + 1}`]: score,
   }));
 }
 

@@ -24,6 +24,23 @@ function shouldNotifyLimit(sender) {
   return true;
 }
 
+// Random pick among the options without a blacklisted word; null if all of
+// them contain one (then nothing is sent).
+function pickSuggestion(suggestions) {
+  const allowed = suggestions
+    .map((_, i) => i)
+    .filter((i) => !isBlacklisted(suggestions[i][`message-content-${i + 1}`]));
+  if (allowed.length === 0) return null;
+  const pick = allowed[Math.floor(Math.random() * allowed.length)];
+  const chosen = suggestions[pick];
+  return {
+    option: pick + 1,
+    text: chosen[`message-content-${pick + 1}`],
+    timestamp: chosen[`timestamp-${pick + 1}`],
+    id: chosen[`message-id-${pick + 1}`],
+  };
+}
+
 // Track latest message per sender to skip outdated requests
 const latestMessage = new Map();
 let processing = false;
@@ -58,28 +75,18 @@ async function processQueue(gateway) {
       // Log all options
       suggestions.forEach((opt, i) => {
         console.log(
-          `  Option ${i + 1}: ${opt[`message-content-${i + 1}`]},${opt[`timestamp-${i + 1}`]},${opt[`message-id-${i + 1}`]}`,
+          `  Option ${i + 1} (${opt[`score-${i + 1}`].toFixed(3)}): ${opt[`message-content-${i + 1}`]},${opt[`timestamp-${i + 1}`]},${opt[`message-id-${i + 1}`]}`,
         );
       });
 
-      // Random pick among the options without a blacklisted word; if all of
-      // them contain one, nothing is sent.
-      const allowed = suggestions
-        .map((_, i) => i)
-        .filter(
-          (i) => !isBlacklisted(suggestions[i][`message-content-${i + 1}`]),
-        );
-      if (allowed.length === 0) {
+      const chosen = pickSuggestion(suggestions);
+      if (!chosen) {
         console.log(`All options blacklisted, no reply sent to ${sender}`);
         continue;
       }
-      const pick = allowed[Math.floor(Math.random() * allowed.length)];
-      const chosen = suggestions[pick];
-      const text = chosen[`message-content-${pick + 1}`];
-      const timestamp = chosen[`timestamp-${pick + 1}`];
-      const id = chosen[`message-id-${pick + 1}`];
+      const { option, text, timestamp, id } = chosen;
 
-      console.log(`AI picked option ${pick + 1}: ${text},${timestamp},${id}`);
+      console.log(`AI picked option ${option}: ${text},${timestamp},${id}`);
 
       await gateway.sendAndStore(sender, text);
 
@@ -129,4 +136,4 @@ function handleIncomingMessage(msg, gateway) {
   }
 }
 
-module.exports = { handleIncomingMessage };
+module.exports = { handleIncomingMessage, pickSuggestion };
